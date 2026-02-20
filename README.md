@@ -17,13 +17,18 @@ python3 app.py
 - `HOST`：默认 `0.0.0.0`
 - `PORT`：默认 `8080`
 
+时间规则（UTC）：
+
+- `ts` / `updated_at` 均为 ISO UTC 格式（例如 `2026-02-20T14:30:12.345Z`）
+- 文件名 `tsCompact` 基于 UTC 生成（例如 `20260220T143012345`）
+
 ## 1) 写入 API
 
 `POST /memories`
 
-必填：`user_id`, `agent_role`, `type(content|note|spec)`, `content`, `idempotency_key`
+必填：`user_id`, `agent_role`, `type(content|note|spec)`, `content`
 
-选填：`project_id`(默认 `global`), `visibility`(默认 `both`), `scope`, `source`, `tags`
+选填：`project_id`(默认 `global`), `visibility`(默认 `both`), `scope`, `source`, `tags`, `idempotency_key`（推荐提供）
 
 返回：`memory_id`, `canonical_path`, `ts`, `deduped`
 
@@ -36,6 +41,7 @@ python3 app.py
 - 文件名 UUID 使用 v7-like 时间有序格式
 - Front-matter 存 metadata，正文存 `content`
 - `idempotency_key` 在 `(user_id, agent_role, project_id)` 维度去重
+- 未提供 `idempotency_key` 时，每次请求都会创建新 memory（`deduped=false`）
 
 示例：
 
@@ -58,7 +64,7 @@ curl -X POST 'http://127.0.0.1:8080/memories' \
 
 ## 2) 检索 API
 
-`GET /memories:searchByProject?project_id=...&query=...&visibility=...&limit=...&time_range=...`
+`GET /memories:searchByProject?project_id=...&query=...&visibility=...&limit=...&time_range=...&include_content=0|1`
 
 返回包含：
 
@@ -68,11 +74,20 @@ curl -X POST 'http://127.0.0.1:8080/memories' \
 - `searched_paths[]`
 - `engine_trace_id`
 
+`hits[]` 默认返回：`memory_id`, `canonical_path`, `type`, `ts`, `score`, `snippet`, `tags`（及其他兼容字段）。
+
+兼容开关：
+
+- 默认不返回 `content`
+- 仅当 `include_content=1` 时返回 `content`（用于调试）
+
 why_hit.reasons 支持：`semantic | keyword | recency`
 
 评分：`semantic*0.7 + keyword*0.2 + recency*0.1`
 
 `time_range` 目前支持：`7d`, `30d`, `12h` 这类格式。
+
+`searched_paths[]` 返回 canonical 目录路径，不暴露宿主机绝对路径。
 
 ## 3) 拉取 API（Polling）
 

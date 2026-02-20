@@ -14,9 +14,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 
-UUID_EPOCH_DIFF_MS = 0x01B21DD213814000 // 10000
-
-
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -37,8 +34,15 @@ def tokenize(text: str) -> List[str]:
     return [t for t in re.split(r"[^a-zA-Z0-9_\u4e00-\u9fff]+", text.lower()) if t]
 
 
+def make_snippet(text: str, max_len: int = 300) -> str:
+    normalized = re.sub(r"\s+", " ", text).strip()
+    if len(normalized) <= max_len:
+        return normalized
+    return normalized[:max_len]
+
+
 def uuid7_like(ts_ms: Optional[int] = None) -> str:
-    # UUIDv7 layout with millisecond timestamp in high bits, random remainder.
+    # UUIDv7-like layout with millisecond timestamp in high bits, random remainder.
     if ts_ms is None:
         ts_ms = now_ms()
     ts48 = ts_ms & ((1 << 48) - 1)
@@ -114,7 +118,10 @@ class MemoryStore:
         project_id = payload.get("project_id") or "global"
         visibility = payload.get("visibility") or "both"
         tags = payload.get("tags") or []
-        idempotency_key = payload.get("idempotency_key")
+        raw_idempotency_key = payload.get("idempotency_key")
+        idempotency_key = None
+        if raw_idempotency_key is not None:
+            idempotency_key = str(raw_idempotency_key).strip() or None
 
         if payload.get("type") not in {"content", "note", "spec"}:
             raise ValueError("type must be one of: content, note, spec")
@@ -122,28 +129,27 @@ class MemoryStore:
             raise ValueError("visibility must be one of: im, coding, both")
         if not isinstance(tags, list):
             raise ValueError("tags must be an array")
-        if not idempotency_key:
-            raise ValueError("idempotency_key is required")
 
         user_id = str(payload["user_id"])
         agent_role = str(payload["agent_role"])
         if not self.validate_role(agent_role):
             raise ValueError("agent_role is not in allowlist")
 
-        dedupe_key = self._dedupe_key(user_id, agent_role, project_id, str(idempotency_key))
-
         with self.lock:
             c = self.conn.cursor()
-            row = c.execute(
-                "SELECT m.memory_id, m.canonical_path, m.ts_ms FROM idempotency i JOIN memories m ON i.memory_id = m.memory_id WHERE i.dedupe_key = ?",
-                (dedupe_key,),
-            ).fetchone()
-            if row:
-                return {
-                    "memory_id": row["memory_id"],
-                    "canonical_path": row["canonical_path"],
-                    "ts": iso_utc(row["ts_ms"]),
-                }, True
+            dedupe_key = None
+            if idempotency_key:
+                dedupe_key = self._dedupe_key(user_id, agent_role, project_id, idempotency_key)
+                row = c.execute(
+                    "SELECT m.memory_id, m.canonical_path, m.ts_ms FROM idempotency i JOIN memories m ON i.memory_id = m.memory_id WHERE i.dedupe_key = ?",
+                    (dedupe_key,),
+                ).fetchone()
+                if row:
+                    return {
+                        "memory_id": row["memory_id"],
+                        "canonical_path": row["canonical_path"],
+                        "ts": iso_utc(row["ts_ms"]),
+                    }, True
 
             memory_id = uuid7_like(ts_ms)
             compact = ts_compact(ts_ms)
@@ -201,10 +207,11 @@ class MemoryStore:
                     token_set,
                 ),
             )
-            c.execute(
-                "INSERT INTO idempotency(dedupe_key, memory_id, created_at_ms) VALUES (?, ?, ?)",
-                (dedupe_key, memory_id, ts_ms),
-            )
+            if dedupe_key:
+                c.execute(
+                    "INSERT INTO idempotency(dedupe_key, memory_id, created_at_ms) VALUES (?, ?, ?)",
+                    (dedupe_key, memory_id, ts_ms),
+                )
             self.conn.commit()
 
             return {
@@ -220,6 +227,7 @@ class MemoryStore:
         visibility: Optional[str],
         limit: int,
         time_range: Optional[str],
+        include_content: bool = False,
     ) -> Dict[str, Any]:
         trace_id = str(uuid.uuid4())
         now = now_ms()
@@ -274,25 +282,27 @@ class MemoryStore:
             if not reasons:
                 continue
 
-            hits.append(
-                {
-                    "memory_id": r["memory_id"],
-                    "project_id": r["project_id"],
-                    "agent_role": r["agent_role"],
-                    "type": r["type"],
-                    "visibility": r["visibility"],
-                    "content": content,
-                    "canonical_path": r["canonical_path"],
-                    "ts": iso_utc(r["ts_ms"]),
-                    "score": round(score, 6),
-                    "score_breakdown": {
-                        "formula": "semantic*0.7 + keyword*0.2 + recency*0.1",
-                        "semantic": round(semantic, 6),
-                        "keyword": round(keyword, 6),
-                        "recency": round(recency, 6),
-                    },
-                }
-            )
+            hit = {
+                "memory_id": r["memory_id"],
+                "project_id": r["project_id"],
+                "agent_role": r["agent_role"],
+                "type": r["type"],
+                "visibility": r["visibility"],
+                "snippet": make_snippet(content, 300),
+                "tags": json.loads(r["tags_json"] or "[]"),
+                "canonical_path": r["canonical_path"],
+                "ts": iso_utc(r["ts_ms"]),
+                "score": round(score, 6),
+                "score_breakdown": {
+                    "formula": "semantic*0.7 + keyword*0.2 + recency*0.1",
+                    "semantic": round(semantic, 6),
+                    "keyword": round(keyword, 6),
+                    "recency": round(recency, 6),
+                },
+            }
+            if include_content:
+                hit["content"] = content
+            hits.append(hit)
 
         hits.sort(key=lambda x: (x["score"], x["ts"]), reverse=True)
         hits = hits[: max(1, min(limit, 200))]
@@ -315,7 +325,7 @@ class MemoryStore:
         ]
 
         searched_paths = sorted({
-            str((self.root / h["canonical_path"].lstrip("/")).parent)
+            Path(h["canonical_path"]).parent.as_posix()
             for h in hits
         })
 
@@ -328,6 +338,7 @@ class MemoryStore:
                 "visibility": visibility or "both",
                 "limit": limit,
                 "time_range": time_range,
+                "include_content": include_content,
             },
             "searched_paths": searched_paths,
             "engine_trace_id": trace_id,
@@ -413,7 +424,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
         try:
             payload = self._parse_json_body()
-            required = ["user_id", "agent_role", "type", "content", "idempotency_key"]
+            required = ["user_id", "agent_role", "type", "content"]
             missing = [k for k in required if payload.get(k) in (None, "")]
             if missing:
                 raise ValueError(f"missing required fields: {', '.join(missing)}")
@@ -440,8 +451,11 @@ class AppHandler(BaseHTTPRequestHandler):
                     raise ValueError("visibility must be one of: im, coding, both")
                 limit = int((q.get("limit") or ["20"])[0])
                 time_range = (q.get("time_range") or [None])[0]
+                include_content = (q.get("include_content") or ["0"])[0] in {"1", "true", "True"}
 
-                resp = self.store.search_by_project(project_id, query, visibility, limit, time_range)
+                resp = self.store.search_by_project(
+                    project_id, query, visibility, limit, time_range, include_content=include_content
+                )
                 self._send_json(HTTPStatus.OK, resp)
             except ValueError as e:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
