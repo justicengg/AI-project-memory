@@ -14,6 +14,7 @@ python3 app.py
 - `MEMORY_DATA_ROOT`：记忆文件根目录（默认 `./data/memory_store`）
 - `MEMORY_DB_PATH`：SQLite 索引路径（默认 `./data/memory_store/index.db`）
 - `AGENT_ROLE_ALLOWLIST`：角色白名单（逗号分隔，默认 `im,coding`）
+- `MEMORY_API_TOKEN`：API 鉴权 token（默认空；仅当设置后启用 `POST /memories` 鉴权）
 - `HOST`：默认 `0.0.0.0`
 - `PORT`：默认 `8080`
 
@@ -42,6 +43,8 @@ python3 app.py
 - Front-matter 存 metadata，正文存 `content`
 - `idempotency_key` 在 `(user_id, agent_role, project_id)` 维度去重
 - 未提供 `idempotency_key` 时，每次请求都会创建新 memory（`deduped=false`）
+- 若设置了 `MEMORY_API_TOKEN`，`POST /memories` 必须携带 `Authorization: Bearer <token>`，否则返回 `401 {"error":"unauthorized"}`
+- `GET /health`、`GET /memories`、`GET /memories:searchByProject` 当前不启用鉴权（MVP）
 
 示例：
 
@@ -59,6 +62,20 @@ curl -X POST 'http://127.0.0.1:8080/memories' \
     "source":"slack",
     "tags":["decision","sync"],
     "idempotency_key":"im-20260220-001"
+  }'
+```
+
+鉴权开启时示例（已设置 `MEMORY_API_TOKEN`）：
+
+```bash
+curl -X POST 'http://127.0.0.1:8080/memories' \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' \
+  -d '{
+    "user_id":"u1",
+    "agent_role":"im",
+    "type":"note",
+    "content":"Decision: use polling first"
   }'
 ```
 

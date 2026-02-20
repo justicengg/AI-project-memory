@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import hmac
 import os
 import re
 import sqlite3
@@ -399,6 +400,7 @@ class MemoryStore:
 
 class AppHandler(BaseHTTPRequestHandler):
     store: MemoryStore = None  # type: ignore
+    memory_api_token: Optional[str] = None
 
     def _send_json(self, status: int, data: Dict[str, Any]) -> None:
         b = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -416,10 +418,23 @@ class AppHandler(BaseHTTPRequestHandler):
         except Exception:
             raise ValueError("invalid JSON body")
 
+    def _is_post_authorized(self) -> bool:
+        if not self.memory_api_token:
+            return True
+        auth = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not auth.startswith(prefix):
+            return False
+        token = auth[len(prefix) :]
+        return hmac.compare_digest(token, self.memory_api_token)
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path != "/memories":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            return
+        if not self._is_post_authorized():
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
 
         try:
@@ -497,11 +512,13 @@ def load_role_allowlist() -> List[str]:
 def main() -> None:
     data_root = os.getenv("MEMORY_DATA_ROOT", "./data/memory_store")
     db_path = os.getenv("MEMORY_DB_PATH", "./data/memory_store/index.db")
+    memory_api_token = os.getenv("MEMORY_API_TOKEN", "").strip()
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8080"))
 
     store = MemoryStore(data_root, db_path, load_role_allowlist())
     AppHandler.store = store
+    AppHandler.memory_api_token = memory_api_token or None
 
     server = ThreadingHTTPServer((host, port), AppHandler)
     print(f"Memory API listening on http://{host}:{port}")
